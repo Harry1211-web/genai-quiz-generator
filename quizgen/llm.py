@@ -33,6 +33,29 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+class ToolsUnsupported(RuntimeError):
+    """The endpoint rejected a request with `tools` (no function calling for this model)."""
+
+
+@dataclass
+class ToolReply:
+    """One assistant turn of a tool-calling conversation.
+    tool_calls: [{"id": str, "name": str, "args": dict}] - empty when the model answered in text."""
+
+    content: str
+    tool_calls: list[dict]
+
+
+def _parse_args(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        val = json.loads(raw or "{}")
+        return val if isinstance(val, dict) else {"_raw": raw}
+    except json.JSONDecodeError:
+        return {"_raw": raw}  # kept so the error can be shown to the model
+
+
 @dataclass
 class Usage:
     calls: int = 0
@@ -118,6 +141,32 @@ class OpenAICompatLLM:
         self.usage.completion_tokens += u.get("completion_tokens", 0)
         return data["choices"][0]["message"]["content"]
 
+    def chat_tools(self, messages: list[dict], tools: list[dict]) -> ToolReply:
+        """One call with function calling (OpenAI format: messages may hold assistant tool_calls
+        and role=tool results). No JSON mode: the structured answer arrives as tool arguments."""
+        if self.cost_usd() >= self.budget_usd:
+            raise BudgetExceeded(f"Spent ${self.cost_usd():.3f} >= budget ${self.budget_usd}")
+        t0 = time.perf_counter()
+        body = self._body(messages, 0.0, json_mode=False)
+        body.update(tools=tools, tool_choice="auto")
+        r = self._post(body)
+        if r.status_code >= 400:
+            msg = _error_message(r)
+            if r.status_code == 400 and "tool" in msg.lower():
+                raise ToolsUnsupported(f"{self.model}: {msg}")
+            raise LLMRequestError(f"{self.model} at {self.base_url}: HTTP {r.status_code} - {msg}")
+        data = r.json()
+        self.usage.calls += 1
+        self.usage.seconds += time.perf_counter() - t0
+        u = data.get("usage") or {}
+        self.usage.prompt_tokens += u.get("prompt_tokens", 0)
+        self.usage.completion_tokens += u.get("completion_tokens", 0)
+        msg = data["choices"][0]["message"]
+        calls = [{"id": c.get("id") or f"call_{i}", "name": c["function"]["name"],
+                  "args": _parse_args(c["function"].get("arguments"))}
+                 for i, c in enumerate(msg.get("tool_calls") or [])]
+        return ToolReply(msg.get("content") or "", calls)
+
 
 def post_with_retries(url: str, body: dict, headers: dict, timeout: float) -> httpx.Response:
     """POST with retries for network errors, 429 and 5xx (exponential backoff).
@@ -197,6 +246,42 @@ class OllamaLLM:
             _warn(f"{self.model}: answer cut off at {used} tokens - the context window is full "
                   f"(set LLM_NUM_CTX_<n>=16384 in .env, or turn thinking off)")
         return data["message"]["content"]
+
+    def chat_tools(self, messages: list[dict], tools: list[dict]) -> ToolReply:
+        """Function calling through Ollama's native API. Ollama wants tool arguments as objects
+        (not JSON strings) and tool results as role=tool messages without an id."""
+        native = []
+        for m in messages:
+            m = dict(m)
+            if m.get("tool_calls"):
+                m["tool_calls"] = [{"function": {"name": c["function"]["name"],
+                                                 "arguments": _parse_args(c["function"]["arguments"])}}
+                                   for c in m["tool_calls"]]
+            m.pop("tool_call_id", None)
+            native.append(m)
+        t0 = time.perf_counter()
+        body: dict = {"model": self.model, "messages": native, "tools": tools, "stream": False,
+                      "options": {"temperature": 0.0}}
+        if self.num_ctx:
+            body["options"]["num_ctx"] = self.num_ctx
+        if self.think is not None:
+            body["think"] = self.think
+        r = post_with_retries(self._url(), body, {}, self.timeout)
+        if r.status_code >= 400:
+            msg = _error_message(r)
+            if "tool" in msg.lower():
+                raise ToolsUnsupported(f"{self.model}: {msg}")
+            raise LLMRequestError(f"{self.model} at {self._url()}: HTTP {r.status_code} - {msg}")
+        data = r.json()
+        self.usage.calls += 1
+        self.usage.seconds += time.perf_counter() - t0
+        self.usage.prompt_tokens += data.get("prompt_eval_count", 0)
+        self.usage.completion_tokens += data.get("eval_count", 0)
+        msg = data["message"]
+        calls = [{"id": f"call_{i}", "name": c["function"]["name"],
+                  "args": _parse_args(c["function"].get("arguments"))}
+                 for i, c in enumerate(msg.get("tool_calls") or [])]
+        return ToolReply(msg.get("content") or "", calls)
 
 
 class LLMRequestError(RuntimeError):
@@ -373,6 +458,8 @@ class FakeLLM:
             src = doc_text.lower()
             idx = next((i for i, o in enumerate(data["options"]) if o.lower() in src), -1)
             out = {"answer_index": idx, "reason": "fake"}
+        elif task == "critic":
+            out = {"weak": [], "reason": "fake critic: no weak distractor"}
         elif task == "judge":
             h = int(hashlib.md5(prompt.encode()).hexdigest(), 16)
             out = {k: int((h >> i) % 5 != 0) for i, k in enumerate(
@@ -384,6 +471,19 @@ class FakeLLM:
         text = json.dumps(out, ensure_ascii=False)
         self.usage.completion_tokens += len(text) // 4
         return text
+
+    def chat_tools(self, messages: list[dict], tools: list[dict]) -> ToolReply:
+        """Fake agent: first searches the document, then submits a cloze question built from it."""
+        self.usage.calls += 1
+        prompt = "\n".join(str(m.get("content") or "") for m in messages)
+        self.usage.prompt_tokens += len(prompt) // 4
+        docs = re.findall(r"<document[^>]*>\n(.*?)</document>", prompt, re.DOTALL)
+        sents = [s for s in _sentences(docs[-1] if docs else prompt) if len(s.split()) >= 6]
+        if not any(m.get("role") == "tool" for m in messages):
+            words = " ".join(sents[0].split()[:3]) if sents else "the"
+            return ToolReply("", [{"id": "call_0", "name": "search_document", "args": {"query": words}}])
+        args = _cloze(sents[-1], sents) if sents else {}
+        return ToolReply("", [{"id": "call_1", "name": "submit_question", "args": args}])
 
 
 def _sentences(text: str) -> list[str]:

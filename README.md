@@ -185,6 +185,18 @@ verification and judging after every question. After a crash, a timeout or Ctrl+
 again - finished work is skipped, so nothing is paid for twice. Ratings already typed into
 `labeling_sheet.csv` are kept when the sheet is rebuilt (a backup is written first).
 
+## LangGraph workflow (Sprint 4)
+
+`quizgen/graph.py` runs the same generator and checks as a LangGraph state graph that adds a bounded
+repair loop, explicit rejection with reasons, a per-section budget, an optional distractor critic, a
+tool-calling revision agent, human review of generator/verifier disagreements (`interrupt`) and SQLite
+checkpointing. `eval/graph_experiment.py` compares it with the plain pipeline on the same questions.
+Details, concept-to-code map and the experiment: [docs/LANGGRAPH.md](docs/LANGGRAPH.md).
+
+```bash
+python -m quizgen.graph lecture.pdf --strategy v2 --max-attempts 3 [--critic 1] [--hitl]
+```
+
 ## Design decisions
 
 See [`docs/DECISIONS.md`](docs/DECISIONS.md).

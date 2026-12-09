@@ -65,6 +65,15 @@ class VerifyAnswer(BaseModel):
     reason: str
 
 
+class DistractorReview(BaseModel):
+    """The critic's verdict on the distractors of one question (used by the LangGraph workflow)."""
+
+    weak: list[int] = Field(default_factory=list,
+                            description="Positions (0-3) of distractors that are absurd, give the answer "
+                                        "away, or are not plausible to a learner. Never the correct option.")
+    reason: str = Field(description="One sentence per weak distractor, or 'ok'")
+
+
 class JudgeScore(BaseModel):
     """LLM-as-judge score on the 5-criterion rubric (0/1 per criterion)."""
 
